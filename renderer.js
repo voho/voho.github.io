@@ -1093,7 +1093,8 @@ export class Canvas2DRenderer {
         const layers = [sim.wM87, sim.wGarg, sim.wCyg]
             .map((weight, i) => ({ weight, img: weight > 0.005 ? this.still(i) : null }))
             .filter(({ img }) => img?.naturalWidth);
-        const key = `${w}x${h}:`
+        const size = Math.min(w, h) * config.STILL_SPAN * config.CAM_DIST / sim.cam.baseDist;
+        const key = `${w}x${h}:${size}:`
             + layers.map(({ weight, img }) => `${img.src}@${weight.toFixed(2)}`);
         if (key === this.backdropKey) return;
         this.backdropKey = key;
@@ -1104,7 +1105,6 @@ export class Canvas2DRenderer {
         const ctx = this.backdrop.getContext('2d');
         ctx.globalAlpha = 1;
         ctx.drawImage(this.starLayer(w, h, dpr), 0, 0);
-        const size = Math.min(w, h) * config.STILL_SPAN * config.CAM_DIST / sim.cam.baseDist;
         let total = 0;
         for (const { weight, img } of layers) {
             // Drawing each over the last at weight / total averages them.
