@@ -1,6 +1,7 @@
 // script.js
 // Bootstraps the relativistic Black Hole simulation: WebGL2 geodesic raymarch
-// + HDR bloom renderer with automatic Canvas 2D fallback, fixed sky-locked
+// + HDR bloom renderer that steps down to Canvas 2D stills and finally a
+// frozen frame when a device cannot keep up, fixed sky-locked
 // starfield, cursor matter emission & horizon oblivion absorption, link-hover
 // spacetime transitions (M87* -> Gargantua / Cygnus X-1), adaptive quality
 // governor with a ~60 fps cap, and reduced-motion handling.
@@ -8,7 +9,7 @@
 import { config } from './config.js';
 import { BlackHoleSimulation } from './simulation.js';
 import { WebGL2Renderer, Canvas2DRenderer } from './renderer.js';
-import { QualityGovernor } from './quality.js';
+import { QualityGovernor, pixelRatios } from './quality.js';
 
 const root = document.documentElement;
 const glCanvas = document.getElementById('bg-gl');
@@ -19,6 +20,7 @@ const view = {
     w: 1,
     h: 1,
     dpr: 1,
+    sceneDpr: 1,
     pointer: { x: 0.5, y: 0.5, strength: 0, targetStrength: 0 },
     parallax: { x: 0, y: 0, tx: 0, ty: 0 },
 };
@@ -29,13 +31,15 @@ const lowPower = (navigator.hardwareConcurrency || 8) <= 4
     || (navigator.deviceMemory || 8) <= 4
     || navigator.connection?.saveData === true
     || window.matchMedia('(pointer: coarse)').matches;
-const governor = new QualityGovernor(lowPower);
+root.classList.toggle('low-power', lowPower);
+let governor = new QualityGovernor(lowPower);
 let quality = governor.settings;
 
 let sim = null;
 let glRenderer = null;
 let c2dRenderer = null;
 let useWebGL = false;
+let frozen = false; // even Canvas 2D was too slow: keep the last frame
 let rafId = null;
 let rebuildTimer = 0;
 const camOffset = { x: 0, y: 0 };
@@ -44,13 +48,40 @@ function setBackend(webglActive) {
     useWebGL = webglActive;
     glCanvas.hidden = !webglActive;
     c2dCanvas.hidden = webglActive;
+    governor = new QualityGovernor(lowPower, !webglActive);
+    quality = governor.settings;
 }
+
+const isStill = () => reducedMotion.matches || frozen;
+
+// Next rung down when the current renderer cannot keep up at its lowest level.
+function giveUp() {
+    if (!useWebGL) {
+        frozen = true;
+        stopLoop();
+        dismissHint();
+        return;
+    }
+    setBackend(false);
+    fitCanvases();
+    // Frees the GPU memory; the context is not coming back.
+    glRenderer.gl.getExtension('WEBGL_lose_context')?.loseContext();
+}
+
+function measureDpr() {
+    const ratios = pixelRatios(view.w, view.h, window.devicePixelRatio || 1);
+    view.sceneDpr = ratios.scene;
+    view.dpr = useWebGL ? ratios.canvas : ratios.scene;
+}
+
+let fittedRatio = 0;
 
 function fitCanvases() {
     const refCanvas = useWebGL ? glCanvas : c2dCanvas;
     view.w = Math.max(1, refCanvas.clientWidth || window.innerWidth);
     view.h = Math.max(1, refCanvas.clientHeight || window.innerHeight);
-    view.dpr = Math.min(window.devicePixelRatio || 1, config.MAX_DPR);
+    measureDpr();
+    fittedRatio = window.devicePixelRatio;
 
     const pw = Math.max(2, Math.round(view.w * view.dpr));
     const ph = Math.max(2, Math.round(view.h * view.dpr));
@@ -64,26 +95,21 @@ function fitCanvases() {
     }
 }
 
-// Returns whether a WebGL frame was drawn, i.e. one the governor may time.
+// Returns whether a frame was drawn, i.e. one the governor may time.
 function renderOnce() {
     if (!sim) return false;
-    if (useWebGL) {
-        if (glRenderer.render(sim, view, quality)) {
-            onFirstFrame();
-            return true;
-        }
-        if (!glRenderer.failed) {
-            // Shaders still compiling. The animation loop retries every frame;
-            // without it (reduced motion) retry here.
-            if (rafId === null) requestAnimationFrame(renderOnce);
-            return false;
-        }
+    if (useWebGL && glRenderer.failed) {
         setBackend(false);
         fitCanvases();
     }
-    c2dRenderer.render(sim, view);
+    if (!(useWebGL ? glRenderer : c2dRenderer).render(sim, view, quality)) {
+        // Shaders or fallback images still loading. The animation loop retries
+        // every frame; without it (reduced motion) retry here.
+        if (rafId === null) requestAnimationFrame(renderOnce);
+        return false;
+    }
     onFirstFrame();
-    return false;
+    return true;
 }
 
 function rebuildSim() {
@@ -93,18 +119,17 @@ function rebuildSim() {
     } else {
         sim = new BlackHoleSimulation(view.w, view.h);
     }
-    if (reducedMotion.matches) renderOnce();
+    if (isStill()) renderOnce();
 }
 
 function onResize() {
     const refCanvas = useWebGL ? glCanvas : c2dCanvas;
     const cw = Math.max(1, refCanvas.clientWidth || window.innerWidth);
     const ch = Math.max(1, refCanvas.clientHeight || window.innerHeight);
-    const dpr = Math.min(window.devicePixelRatio || 1, config.MAX_DPR);
-    if (cw === view.w && ch === view.h && dpr === view.dpr) return;
+    if (cw === view.w && ch === view.h && window.devicePixelRatio === fittedRatio) return;
 
     fitCanvases();
-    if (sim && !reducedMotion.matches) renderOnce();
+    if (sim && !isStill()) renderOnce();
     clearTimeout(rebuildTimer);
     rebuildTimer = setTimeout(rebuildSim, config.RESIZE_DEBOUNCE_MS);
 }
@@ -112,13 +137,12 @@ function onResize() {
 // --- Animation loop ---------------------------------------------------------
 
 // The first rAF callbacks only time the display, without rendering, so a slow
-// GPU cannot pass for a slow screen. High-refresh displays then render every
-// Nth callback (~60 fps): a background should not double the GPU load.
+// GPU cannot pass for a slow screen. High-refresh displays then skip callbacks
+// to stay near 60 fps: a background should not double the GPU load.
 const CALIBRATION_FRAMES = 12;
 const rafTimes = [];
+let rafGap = 1000 / 60;
 let frameEvery = 1;
-let targetFps = 60;
-let rafCount = 0;
 let lastInput = performance.now(); // the intro counts as activity
 let last = 0;
 
@@ -128,7 +152,7 @@ function calibrate(now) {
     const gaps = rafTimes.slice(1).map((t, i) => t - rafTimes[i]).sort((a, b) => a - b);
     const hz = Math.max(30, Math.min(240, 1000 / gaps[gaps.length >> 1]));
     frameEvery = Math.max(1, Math.floor(hz / 60 + 0.25));
-    targetFps = hz / frameEvery;
+    rafGap = 1000 / hz;
     last = now;
 }
 
@@ -139,9 +163,10 @@ function frame(now) {
         return;
     }
     const idle = now - lastInput > config.IDLE_AFTER_MS;
-    const every = idle ? frameEvery * 2 : frameEvery;
-    const fps = targetFps * frameEvery / every;
-    if (++rafCount % every) return;
+    const interval = rafGap * frameEvery * (idle || quality.halfRate ? 2 : 1);
+    // By elapsed time, not by counting callbacks: when the browser itself
+    // halves the callback rate (battery saver), counting would halve it again.
+    if (now - last < interval - rafGap / 2) return;
 
     const rawDt = (now - last) / 1000;
     const dt = Math.min(rawDt, 0.05);
@@ -165,16 +190,20 @@ function frame(now) {
         prevNormY = view.pointer.y;
     }
 
-    camOffset.x = view.parallax.x + config.DRIFT_X * Math.sin(sim.time * 0.11);
-    camOffset.y = view.parallax.y + config.DRIFT_Y * Math.sin(sim.time * 0.077 + 1.3);
+    // The Canvas 2D backdrop is a still, so its camera has to stay put.
+    const sway = useWebGL ? 1 : 0;
+    camOffset.x = sway * (view.parallax.x + config.DRIFT_X * Math.sin(sim.time * 0.11));
+    camOffset.y = sway * (view.parallax.y + config.DRIFT_Y * Math.sin(sim.time * 0.077 + 1.3));
     sim.update(dt, quality, camOffset);
     // Raising quality is a visible change (sharper, more dust), so it waits
     // for activity; while the visitor is reading it can only drop.
-    if (renderOnce() && governor.sample(rawDt, fps, !idle)) quality = governor.settings;
+    if (!renderOnce()) return;
+    if (governor.sample(rawDt, 1000 / interval, !idle)) quality = governor.settings;
+    if (governor.exhausted) giveUp();
 }
 
 function startLoop() {
-    if (rafId !== null || reducedMotion.matches) return;
+    if (rafId !== null || isStill()) return;
     last = performance.now();
     rafId = requestAnimationFrame(frame);
 }
@@ -232,7 +261,7 @@ window.addEventListener('touchcancel', resetPointer, { passive: true });
 window.addEventListener('pointerdown', (ev) => {
     dismissHint();
     lastInput = performance.now();
-    if (reducedMotion.matches || !sim) return;
+    if (isStill() || !sim) return;
     if (ev.target && ev.target.closest && ev.target.closest('a, button')) return;
     sim.pointer.down = true;
     const nx = Math.max(0, Math.min(1, ev.clientX / Math.max(1, view.w)));
@@ -277,7 +306,7 @@ for (const el of document.querySelectorAll('[data-mood]')) {
 
     const mood = Number(el.dataset.mood || 0);
     const onEnter = (ev) => {
-        if (!sim || reducedMotion.matches) return;
+        if (!sim || isStill()) return;
         lastInput = performance.now();
         sim.targetMood = mood;
         const now = performance.now();
@@ -376,7 +405,7 @@ function onFirstFrame() {
     if (hasFrame) return;
     hasFrame = true;
     root.classList.add('has-frame');
-    if (!reducedMotion.matches) sim.ignite();
+    if (!isStill()) sim.ignite(useWebGL);
     resolveFirstFrame();
 }
 

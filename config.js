@@ -48,8 +48,15 @@ export const config = {
     BUTTON_PULSE_COOLDOWN_MS: 320,
 
     // --- WebGL2 Geodesic Raymarch, Dust & Bloom ----------------------------
-    BH_MARCH_STEPS: 72,
-    MAX_DPR: 1.25,
+    BH_MARCH_STEPS: 48,
+    BH_MARCH_STEP: 0.16,     // step length per unit of distance to the horizon
+    // The raymarched scene is the expensive part, so its density is capped in
+    // CSS-pixel terms and in total. The canvas it is upscaled onto is cheap
+    // and stays closer to native, which is what keeps phones sharp.
+    SCENE_MAX_DPR: 1.25,
+    SCENE_MAX_PIXELS: 3.2e6,
+    CANVAS_MAX_DPR: 1.75,
+    CANVAS_MAX_PIXELS: 3.7e6,
     // With no input for this long the loop renders every other frame: the
     // scene moves slowly enough that it reads the same at half the cost.
     IDLE_AFTER_MS: 2500,
@@ -71,12 +78,14 @@ export const config = {
     QUALITY_PROBE_S: 5,      // steady seconds before trying a step up
     QUALITY_PROBE_MAX_S: 80, // a failed step up doubles the wait, up to this
     // Applied on top of the minimum scale when even that cannot hold frame rate.
-    LITE: { marchSteps: 44, bloom: false, dustFraction: 0.28, maxParticles: 500 },
+    // Also halves the target rate: a steady 30 fps beats an uneven 40.
+    LITE: { marchSteps: 34, marchStep: 0.24, dustFraction: 0.28, maxParticles: 500 },
+    // Slow samples in a row at the lowest level before giving up on it.
+    QUALITY_GIVE_UP: 3,
 
-    // --- Look blend ---------------------------------------------------------
-    // The scene rests on LOOKS.cinematic and blends toward LOOKS.deepfield as
-    // the pointer moves off-centre (script.js). Offsets are fractions of the
-    // half-width; LOOK_EASE is the approach rate per second.
+    // --- Canvas 2D Fallback --------------------------------------------------
+    // Side of the square stills, in units of the shorter side of the view.
+    STILL_SPAN: 2,
 
     // --- UI Timing & Device Tilt ---------------------------------------------
     RESIZE_DEBOUNCE_MS: 180,
