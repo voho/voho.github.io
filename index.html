@@ -22,14 +22,17 @@
     <meta name="twitter:card" content="summary">
     <link rel="canonical" href="https://voho.eu/">
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2308101e'/%3E%3Cpath d='M18 44 L32 22 L46 44 Z' fill='none' stroke='%2359d7ff' stroke-width='2.5'/%3E%3Ccircle cx='18' cy='44' r='5' fill='%2359d7ff'/%3E%3Ccircle cx='32' cy='22' r='5' fill='%23c77dff'/%3E%3Ccircle cx='46' cy='44' r='5' fill='%236fa8ff'/%3E%3C/svg%3E">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Sans:wght@400;700&display=swap">
+    <link rel="preload" href="fonts/fira-sans-700.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="fonts/fira-sans-400.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="modulepreload" href="config.js">
     <link rel="modulepreload" href="simulation.js">
     <link rel="modulepreload" href="renderer.js">
     <link rel="modulepreload" href="quality.js">
     <link rel="stylesheet" href="styles.css">
+    <noscript><style>
+        body { background: #05070d url("stills/0.webp") center / 200vmin no-repeat; }
+        @media (max-aspect-ratio: 4/5) { body { background-size: 166vmin; } }
+    </style></noscript>
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",

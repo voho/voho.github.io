@@ -5,6 +5,7 @@
 // same BlackHoleSimulation state.
 
 import { config } from './config.js';
+import { LENS_A, LENS_B } from './simulation.js';
 
 export const SHADERS = {
     FS_VS: `#version 300 es
@@ -36,7 +37,7 @@ uniform float uFov;
 uniform vec3 uBhT1;
 uniform vec3 uBhN;
 uniform vec3 uBhT2;
-uniform float uMarchSteps;
+uniform vec2 uMarch;      // x=step budget, y=step length per unit of distance
 uniform float uSoftClip;  // 0.42 on 8-bit targets (range compression), 0 on half-float
 uniform vec2 uLook;       // x=haze gain, y=galactic band gain
 uniform vec2 uSkyRot;     // cos, sin of the sky's turn about the vertical axis
@@ -223,6 +224,17 @@ vec4 evalDisk(vec3 locP, vec3 locRayDir, vec3 w, float absorb) {
   return vec4(dCol * intensity, alpha);
 }
 
+// Gas density over height h above the disk plane, and its antiderivative.
+float hazeProfile(float h) {
+  float q = max(0.0, 1.0 - 1.5 * abs(h));
+  return q * q;
+}
+
+float hazeIntegral(float h) {
+  float q = max(0.0, 1.0 - 1.5 * abs(h));
+  return sign(h) * (1.0 - q * q * q) / 4.5;
+}
+
 void main() {
   float minDim = max(1.0, min(uRes.x, uRes.y));
   vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / minDim;
@@ -269,15 +281,19 @@ void main() {
   vec3 accum = vec3(0.0);
   float trans = 1.0;
   bool captured = false;
-  float minR = 1e4;
-  int maxSteps = int(uMarchSteps);
+  float minR2 = 1e8;
+  int maxSteps = int(uMarch.x);
 
-  for (int i = 0; i < 72; i++) {
-    if (i >= maxSteps) break;
+  for (int i = 0; i <= maxSteps; i++) {
+    // A ray that is still circling when the budget runs out is lost light;
+    // treating it as sky would paint a false ring inside the shadow.
+    if (i == maxSteps) {
+      captured = true;
+      break;
+    }
     float r2 = dot(pos, pos);
     float invR = inversesqrt(r2);
     float r = r2 * invR;
-    minR = min(minR, r);
 
     // Nothing that crosses the photon sphere (1.5 rs) inward comes back, so
     // the ray is settled there; marching on to the horizon would spend the
@@ -286,7 +302,7 @@ void main() {
       captured = true;
       break;
     }
-    if (r > 13.5 && dot(pos, vel) > 0.0) {
+    if (r > 12.2 && dot(pos, vel) > 0.0) {
       float vDot = dot(pos, vel);
       float cosE = clamp(vDot * invR, 0.0, 1.0);
       vec3 cE = pos - vDot * vel;
@@ -297,18 +313,23 @@ void main() {
     }
 
     float hPrev = dot(pos, uBhN);
-    float dt = clamp((r - rs * 0.96) * 0.10, 0.026, 0.95);
-    float invR2 = invR * invR;
-    float invR5 = invR2 * invR2 * invR;
-    vec3 acc = (-1.5 * rs * h2 * invR5) * pos;
-    if (kerrSpin > 0.0) {
-      acc += cross(uBhN * (kerrSpin * invR2 * invR), vel);
-    }
+    float dt = clamp((r - rs * 0.96) * uMarch.y, 0.04, 1.4);
+    float along = clamp(-dot(pos, vel), 0.0, dt);
+    vec3 nearest = pos + vel * along;
+    minR2 = min(minR2, dot(nearest, nearest));
 
+    // Drift-kick-drift: second-order accurate, so it takes far longer steps
+    // than evaluating the bend at the start of the step for less error.
     vec3 prevPos = pos;
-    vel += acc * dt;
-    vel *= inversesqrt(dot(vel, vel));
-    pos += vel * dt;
+    vec3 mid = pos + vel * (0.5 * dt);
+    float invR2 = 1.0 / dot(mid, mid);
+    float invR1 = sqrt(invR2);
+    vec3 acc = (-1.5 * rs * h2 * invR2 * invR2 * invR1) * mid;
+    if (kerrSpin > 0.0) {
+      acc += cross(uBhN * (kerrSpin * invR2 * invR1), vel);
+    }
+    vel = normalize(vel + acc * dt);
+    pos = mid + vel * (0.5 * dt);
     float hCurr = dot(pos, uBhN);
 
     if ((hPrev > 0.0 && hCurr <= 0.0) || (hPrev < 0.0 && hCurr >= 0.0)) {
@@ -323,14 +344,21 @@ void main() {
     }
 
     // Thin glowing gas layer hugging the disk plane: gives the disk volume
-    // when seen edge-on at the cost of a few multiplies per step.
-    if (r < uBhParams.y) {
-      float hz = max(0.0, 1.0 - abs(hCurr) * 1.5);
-      accum += uRingTint * (hz * hz * invR2 * smoothstep(uBhParams.x - 0.2, uBhParams.x + 0.7, r) * 0.42 * uLook.x * dt * trans);
+    // when seen edge-on. Steps are longer than the layer is thick, so its
+    // profile is integrated along the step; point samples would band.
+    if (r < uBhParams.y + 1.4 && (hPrev * hCurr < 0.0 || min(abs(hPrev), abs(hCurr)) < 0.667)) {
+      float rMid = 1.0 / invR1;
+      float dh = hCurr - hPrev;
+      float hz = abs(dh) > 1e-3
+        ? (hazeIntegral(hCurr) - hazeIntegral(hPrev)) / dh
+        : hazeProfile(hCurr);
+      float radial = smoothstep(uBhParams.x - 0.2, uBhParams.x + 0.7, rMid)
+                   * (1.0 - smoothstep(uBhParams.y - 1.0, uBhParams.y + 1.0, rMid));
+      accum += uRingTint * (hz * invR2 * radial * 0.42 * uLook.x * dt * trans);
     }
 
     if (uWeights.z > 0.01) {
-      vec3 locJ = toBhLocal(pos);
+      vec3 locJ = toBhLocal(mid);
       float yAbs = abs(locJ.y);
       if (yAbs > 1.35 && yAbs < 12.0) {
         float rAx = length(locJ.xz);
@@ -347,7 +375,7 @@ void main() {
     }
   }
 
-  float photonRing = exp(-abs(minR - 1.52 * rs) * 6.0);
+  float photonRing = exp(-abs(sqrt(minR2) - 1.52 * rs) * 6.0);
   if (!captured) {
     accum += sampleLensedSky(vel) * trans;
     accum += uRingTint * photonRing * (0.46 + uAbsorb * 0.55);
@@ -454,20 +482,11 @@ void main() {
   float zc = dot(dv, uCamW);
   vec2 a = vec2(dot(dv, uCamU), dot(dv, uCamV)) * (uFov / zc);
   float bW = length(a) * (uCamDist / uFov);
-  float behind = clamp((zc - uCamDist) * 0.45, 0.0, 1.0);
-  // Matter level with the hole already looks magnified (apparent radius
-  // r / sqrt(1 - rs/r)); without this the grains would sit inside the
-  // raymarched disk's inner edge. It fades out for grains nearer the camera.
-  float lens = mix(inversesqrt(1.0 - 1.0 / r), 1.0, clamp((uCamDist - zc) / r, 0.0, 1.0));
-  // Point-mass lens for grains behind the hole. The Einstein radius grows
-  // with the depth behind it (rE^2 = 2 rs d), which is what lifts the far
-  // side of an edge-on disk into the arc over the shadow.
-  if (behind > 0.01 && bW > 0.08) {
-    lens = max(lens, 0.5 * (bW + sqrt(bW * bW + 8.0 * (zc - uCamDist))) / bW);
-  }
-  float behindFade = clamp((zc - (uCamDist + 0.1)) * 1.25, 0.0, 1.0);
-  float shadowMask = smoothstep(2.55, 3.0, bW * lens);
-  float occ = 1.0 - behindFade * (1.0 - shadowMask);
+  // Where the raymarcher sees matter at this spot, fitted to its ray paths:
+  // a point-mass lens whose strength grows from 0 in front of the hole to
+  // full behind it. This lifts the far side into the arc over the shadow.
+  float w = 0.5 + 0.5 * (zc - uCamDist) / length(p);
+  float lens = 0.5 + 0.5 * sqrt(1.0 + 4.0 * w * w * (${LENS_A.toFixed(2)} + ${LENS_B.toFixed(2)} * r) / max(bW * bW, 1e-4));
 
   // Relativistic beaming: the approaching side of the orbit is brighter.
   vec3 vOrb = uBhT2 * cos(phi) - uBhT1 * sin(phi);
@@ -483,7 +502,7 @@ void main() {
   float fade = smoothstep(0.0, 0.06, f) * smoothstep(uBhParams.x, uBhParams.x + 0.9, r);
   float twinkle = 0.70 + 0.30 * sin(uTime * (0.8 + 2.0 * hRnd) + float(gl_VertexID));
   // Grains thinner than a pixel keep their energy by dimming instead.
-  float alpha = occ * fade * twinkle * beam * (0.10 + 0.34 * heat) * min(1.0, px * px);
+  float alpha = fade * twinkle * beam * (0.10 + 0.34 * heat) * min(1.0, px * px);
 
   gl_Position = vec4(a * lens * uNdcScale, 0.0, 1.0);
   gl_PointSize = max(1.0, px * 2.4);
@@ -537,6 +556,23 @@ void main() {
   fragColor = vec4(c / 12.0, 1.0);
 }`,
 
+    // Anamorphic streak: a wide horizontal smear of a coarse bloom level, one
+    // tap per texel. Runs at that level's tiny size, not per screen pixel.
+    STREAK_FS: `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uTex;
+
+void main() {
+  float texel = 1.0 / float(textureSize(uTex, 0).x);
+  vec3 s = vec3(0.0);
+  for (int i = -17; i <= 17; i++) {
+    s += texture(uTex, vUv + vec2(float(i) * texel, 0.0)).rgb * (1.0 - abs(float(i)) / 17.5);
+  }
+  fragColor = vec4(s / 17.5, 1.0);
+}`,
+
     COMP_FS: `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -546,7 +582,7 @@ uniform sampler2D uBloom;
 uniform sampler2D uStreakTex;
 uniform float uBloomStrength;
 uniform float uSoftClip;
-uniform vec3 uFilm;       // x=streak strength, y=streak texel step, z=grain
+uniform vec2 uFilm;       // x=streak strength, y=grain
 uniform float uTime;
 
 vec3 aces(vec3 x) {
@@ -558,29 +594,51 @@ vec3 scene(vec2 uv) {
   return c / max(0.2, 1.0 - dot(c, vec3(0.2126, 0.7152, 0.0722)) * uSoftClip);
 }
 
+// Catmull-Rom upscale in five bilinear fetches (corner taps dropped): keeps
+// edges crisp when the scene is rendered below canvas resolution.
+vec3 sceneSharp(vec2 uv) {
+  vec2 size = vec2(textureSize(uScene, 0));
+  vec2 pos = uv * size;
+  vec2 c = floor(pos - 0.5) + 0.5;
+  vec2 f = pos - c;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 p0 = (c - 1.0) / size;
+  vec2 p3 = (c + 2.0) / size;
+  vec2 p12 = (c + w2 / w12) / size;
+  vec3 mid = scene(p12);
+  vec3 sum = mid * (w12.x * w12.y)
+           + scene(vec2(p12.x, p0.y)) * (w12.x * w0.y)
+           + scene(vec2(p0.x, p12.y)) * (w0.x * w12.y)
+           + scene(vec2(p3.x, p12.y)) * (w3.x * w12.y)
+           + scene(vec2(p12.x, p3.y)) * (w12.x * w3.y);
+  float weight = w12.x * w12.y + w12.x * (w0.y + w3.y) + w12.y * (w0.x + w3.x);
+  // The negative lobes would ring around HDR highlights.
+  return clamp(sum / weight, mid * 0.6, mid * 1.6);
+}
+
 void main() {
   vec2 d = vUv - 0.5;
   float r2 = dot(d, d);
+  vec3 col = sceneSharp(vUv);
   // Lens-like lateral chromatic aberration, zero at the centre.
   vec2 ca = d * r2 * 0.005;
-  vec3 col = vec3(scene(vUv - ca).r, scene(vUv).g, scene(vUv + ca).b);
+  vec3 plain = scene(vUv);
+  col.r = max(0.0, col.r + scene(vUv - ca).r - plain.r);
+  col.b = max(0.0, col.b + scene(vUv + ca).b - plain.b);
   col += texture(uBloom, vUv).rgb * uBloomStrength;
-  if (uFilm.x > 0.0) {
-    // Anamorphic streak: a wide horizontal smear of a coarse bloom level.
-    vec3 s = vec3(0.0);
-    for (int i = -6; i <= 6; i++) {
-      s += texture(uStreakTex, vUv + vec2(float(i) * uFilm.y, 0.0)).rgb * (1.0 - abs(float(i)) / 7.0);
-    }
-    col += s * vec3(0.50, 0.72, 1.0) * (uFilm.x / 7.0);
-  }
+  col += texture(uStreakTex, vUv).rgb * vec3(0.50, 0.72, 1.0) * uFilm.x;
   col *= 1.0 - r2 * 0.30;
   col = pow(aces(col * 1.14), vec3(1.0 / 1.04));
   float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   col += (ign - 0.5) / 255.0;
-  if (uFilm.z > 0.0) {
+  if (uFilm.y > 0.0) {
     vec2 gp = gl_FragCoord.xy + fract(uTime * vec2(7.13, 3.71)) * 311.0;
     float grain = fract(sin(dot(gp, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
-    col += grain * uFilm.z * (0.35 + col.g);
+    col += grain * uFilm.y * (0.35 + col.g);
   }
   fragColor = vec4(col, 1.0);
 }`,
@@ -658,6 +716,7 @@ export class WebGL2Renderer {
         this.paletteWeights = [0, 0, 0];
         this.scene = null;
         this.bloom = [];
+        this.streak = null;
         this.quadVao = null;
         this.lineVao = null;
         this.lineVbo = null;
@@ -669,6 +728,7 @@ export class WebGL2Renderer {
         this.dustProg = null;
         this.downProg = null;
         this.upProg = null;
+        this.streakProg = null;
         this.compProg = null;
     }
 
@@ -688,6 +748,14 @@ export class WebGL2Renderer {
             return false;
         }
         if (!gl) return false;
+        // Browsers do not always flag software GL (virtual machines, remote
+        // desktops, blocked drivers), but its name gives it away.
+        const info = gl.getExtension('WEBGL_debug_renderer_info');
+        const name = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : '';
+        if (/swiftshader|llvmpipe|softpipe|basic render/i.test(name)) {
+            gl.getExtension('WEBGL_lose_context')?.loseContext();
+            return false;
+        }
         this.gl = gl;
         return this.rebuildResources();
     }
@@ -706,6 +774,7 @@ export class WebGL2Renderer {
             dustProg: createProgram(gl, SHADERS.DUST_VS, SHADERS.PART_HEAD_FS),
             downProg: createProgram(gl, SHADERS.FS_VS, SHADERS.DOWN_FS),
             upProg: createProgram(gl, SHADERS.FS_VS, SHADERS.UP_FS),
+            streakProg: createProgram(gl, SHADERS.FS_VS, SHADERS.STREAK_FS),
             compProg: createProgram(gl, SHADERS.FS_VS, SHADERS.COMP_FS),
         };
         return true;
@@ -736,6 +805,7 @@ export class WebGL2Renderer {
             || gl.getExtension('EXT_color_buffer_half_float'));
         this.scene = null;
         this.bloom = [];
+        this.streak = null;
 
         this.quadVao = gl.createVertexArray();
 
@@ -770,12 +840,13 @@ export class WebGL2Renderer {
     ensureTargets(sw, sh) {
         const gl = this.gl;
         if (this.scene && this.scene.w === sw && this.scene.h === sh) return true;
-        for (const t of [this.scene, ...this.bloom]) {
+        for (const t of [this.scene, this.streak, ...this.bloom]) {
             if (!t) continue;
             gl.deleteFramebuffer(t.fbo);
             gl.deleteTexture(t.tex);
         }
         this.bloom = [];
+        this.streak = null;
         this.scene = createTarget(gl, sw, sh, this.hdr);
         if (!this.scene && this.hdr) {
             this.hdr = false;
@@ -792,6 +863,8 @@ export class WebGL2Renderer {
             if (!t) break;
             this.bloom.push(t);
         }
+        const coarse = this.bloom[Math.min(3, this.bloom.length - 1)];
+        if (coarse) this.streak = createTarget(gl, coarse.w, coarse.h, this.hdr);
         return true;
     }
 
@@ -802,9 +875,9 @@ export class WebGL2Renderer {
 
         const cw = Math.max(2, this.canvas.width);
         const ch = Math.max(2, this.canvas.height);
-        const scale = quality.scale || 1;
-        const sw = Math.max(2, Math.round(cw * scale));
-        const sh = Math.max(2, Math.round(ch * scale));
+        const px = view.sceneDpr * quality.scale; // scene pixels per CSS pixel
+        const sw = Math.max(2, Math.round(view.w * px));
+        const sh = Math.max(2, Math.round(view.h * px));
         if (!this.ensureTargets(sw, sh)) return false;
         const softClip = this.hdr ? 0 : 0.42;
 
@@ -850,7 +923,7 @@ export class WebGL2Renderer {
         gl.uniform3fv(b.u.uBhT1, sim.bhT1);
         gl.uniform3fv(b.u.uBhN, sim.bhN);
         gl.uniform3fv(b.u.uBhT2, sim.bhT2);
-        gl.uniform1f(b.u.uMarchSteps, quality.marchSteps || config.BH_MARCH_STEPS);
+        gl.uniform2f(b.u.uMarch, quality.marchSteps, quality.marchStep);
         gl.uniform1f(b.u.uSoftClip, softClip);
         gl.uniform2f(b.u.uLook, config.HAZE_GAIN, config.SKY_GAIN);
         gl.uniform2f(b.u.uSkyRot, Math.cos(sim.skyAngle), Math.sin(sim.skyAngle));
@@ -860,7 +933,6 @@ export class WebGL2Renderer {
 
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE);
-        const px = (view.dpr || 1) * scale;
 
         // 2. Stateless dust grains (attribute-less draw, all maths in the VS)
         const dustCount = quality.dust | 0;
@@ -906,7 +978,7 @@ export class WebGL2Renderer {
         gl.disable(gl.BLEND);
         gl.bindVertexArray(this.quadVao);
         gl.activeTexture(gl.TEXTURE0);
-        const levels = quality.bloom ? this.bloom.length : 0;
+        const levels = this.bloom.length;
         if (levels > 0) {
             const down = this.downProg;
             gl.useProgram(down.program);
@@ -938,6 +1010,14 @@ export class WebGL2Renderer {
             }
             gl.disable(gl.BLEND);
         }
+        if (this.streak) {
+            gl.useProgram(this.streakProg.program);
+            gl.uniform1i(this.streakProg.u.uTex, 0);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.streak.fbo);
+            gl.viewport(0, 0, this.streak.w, this.streak.h);
+            gl.bindTexture(gl.TEXTURE_2D, this.bloom[Math.min(3, levels - 1)].tex);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
 
         // 5. Composite to screen (upscale + aberration + ACES + vignette + dither)
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -946,16 +1026,15 @@ export class WebGL2Renderer {
         gl.bindTexture(gl.TEXTURE_2D, this.scene.tex);
         gl.uniform1i(this.compProg.u.uScene, 0);
         gl.activeTexture(gl.TEXTURE1);
-        // With bloom off the sampler still needs a texture; strength 0 mutes it.
+        // Without bloom targets the sampler still needs a texture; strength 0 mutes it.
         gl.bindTexture(gl.TEXTURE_2D, levels > 0 ? this.bloom[0].tex : this.scene.tex);
         gl.uniform1i(this.compProg.u.uBloom, 1);
         gl.uniform1f(this.compProg.u.uBloomStrength, levels > 0 ? config.BLOOM_STRENGTH / levels : 0);
         gl.uniform1f(this.compProg.u.uSoftClip, softClip);
-        const streak = levels > 0 ? this.bloom[Math.min(3, levels - 1)] : this.scene;
         gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, streak.tex);
+        gl.bindTexture(gl.TEXTURE_2D, (this.streak || this.scene).tex);
         gl.uniform1i(this.compProg.u.uStreakTex, 2);
-        gl.uniform3f(this.compProg.u.uFilm, levels > 0 ? config.STREAK : 0, 2.5 / streak.w, config.GRAIN);
+        gl.uniform2f(this.compProg.u.uFilm, this.streak ? config.STREAK : 0, config.GRAIN);
         gl.uniform1f(this.compProg.u.uTime, sim.time);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.activeTexture(gl.TEXTURE0);
@@ -964,97 +1043,89 @@ export class WebGL2Renderer {
     }
 }
 
+// Fallback for machines that cannot run the raymarcher: stills of its output,
+// one per variant (tools/render-stills.mjs), with the live particles on top.
 export class Canvas2DRenderer {
     constructor(canvas) {
         this.canvas = canvas;
         this.ctx = canvas.getContext('2d');
+        this.stills = [];
         this.stars = null;
+        this.backdrop = document.createElement('canvas');
+        this.backdropKey = '';
     }
 
-    // Static star layer, repainted only when the view size changes.
-    starLayer(w, h) {
+    // Fetched on first use, so WebGL visitors never download any and the hover
+    // variants cost nothing until hovered.
+    still(i) {
+        if (!this.stills[i]) {
+            const img = new Image();
+            img.src = `stills/${config.VARIANTS[i].id}.webp`;
+            this.stills[i] = img;
+        }
+        return this.stills[i];
+    }
+
+    // Static star layer, repainted only when the canvas size changes.
+    starLayer(w, h, dpr) {
         if (this.stars && this.stars.width === w && this.stars.height === h) return this.stars;
         const layer = document.createElement('canvas');
         layer.width = w;
         layer.height = h;
         const ctx = layer.getContext('2d');
-        const count = Math.round((w * h) / 5200);
+        ctx.fillStyle = '#03050a';
+        ctx.fillRect(0, 0, w, h);
+        const count = Math.round((w * h) / (dpr * dpr * 5200));
         for (let i = 0; i < count; i++) {
             const big = Math.random() > 0.9;
+            const size = (big ? 1.6 : 1) * dpr;
             ctx.fillStyle = `rgba(${big ? '255,232,204' : '204,222,255'},${(0.2 + Math.random() * 0.6).toFixed(2)})`;
-            ctx.fillRect(Math.random() * w, Math.random() * h, big ? 1.6 : 1, big ? 1.6 : 1);
+            ctx.fillRect(Math.random() * w, Math.random() * h, size, size);
         }
         this.stars = layer;
         return layer;
     }
 
+    // Stars plus the stills blended by variant weight. Scaling a large image
+    // is the costly part, so the result is reused until a hover changes it.
+    paintBackdrop(sim, w, h, dpr) {
+        // naturalWidth stays 0 while loading and after an error.
+        const layers = [sim.wM87, sim.wGarg, sim.wCyg]
+            .map((weight, i) => ({ weight, img: weight > 0.005 ? this.still(i) : null }))
+            .filter(({ img }) => img?.naturalWidth);
+        const size = Math.min(w, h) * config.STILL_SPAN * config.CAM_DIST / sim.cam.baseDist;
+        const key = `${w}x${h}:${size}:`
+            + layers.map(({ weight, img }) => `${img.src}@${weight.toFixed(2)}`);
+        if (key === this.backdropKey) return;
+        this.backdropKey = key;
+        if (this.backdrop.width !== w || this.backdrop.height !== h) {
+            this.backdrop.width = w;
+            this.backdrop.height = h;
+        }
+        const ctx = this.backdrop.getContext('2d');
+        ctx.globalAlpha = 1;
+        ctx.drawImage(this.starLayer(w, h, dpr), 0, 0);
+        let total = 0;
+        for (const { weight, img } of layers) {
+            // Drawing each over the last at weight / total averages them.
+            total += weight;
+            ctx.globalAlpha = weight / total;
+            ctx.drawImage(img, (w - size) / 2, (h - size) / 2, size, size);
+        }
+    }
+
+    // Returns whether a frame was drawn.
     render(sim, view) {
         const ctx = this.ctx;
-        if (!ctx) return;
+        if (!ctx) return false;
+        // Until the resting still is in, the CSS stand-in keeps showing through.
+        if (!this.still(0).naturalWidth) return false;
+
         const w = view.w, h = view.h;
-
-        ctx.fillStyle = '#03050a';
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(this.starLayer(w, h), 0, 0);
-
-        const cx = w * 0.5 + view.parallax.x * 10;
-        const cy = h * 0.5 - view.parallax.y * 8;
-        const unit = (sim.cam.fov / sim.cam.dist) * Math.min(w, h); // px per world unit
-        const rShadow = unit * 2.6;
-
-        const rCol = Math.round(250 * (sim.wM87 + sim.wGarg) + 75 * sim.wCyg);
-        const gCol = Math.round(140 * sim.wM87 + 195 * sim.wGarg + 210 * sim.wCyg);
-        const bCol = Math.round(48 * sim.wM87 + 96 * sim.wGarg + 255 * sim.wCyg);
-        const tint = (a) => `rgba(${rCol},${gCol},${bCol},${a.toFixed(3)})`;
-
-        // The disk is a circle in the plane with normal bhN: on screen an
-        // ellipse squashed along the projected normal by |n.z|.
-        const n = sim.bhN;
-        const squash = Math.max(0.1, Math.abs(n[2]));
-        const tiltAngle = Math.atan2(-n[1], n[0]);
-        const rOut = unit * 8.2;
-        const glow = 0.6 + Math.min(0.25, sim.absorbGlow * 0.2);
-        // Half the disk at a time: the far half goes behind the shadow, the
-        // near half in front of it.
-        const paintHalf = (near) => {
-            ctx.save();
-            ctx.translate(cx, cy);
-            ctx.rotate(tiltAngle + ((n[2] > 0) === near ? Math.PI : 0));
-            ctx.beginPath();
-            ctx.rect(0, -rOut, rOut, rOut * 2);
-            ctx.clip();
-            ctx.scale(squash, 1);
-            const g = ctx.createRadialGradient(0, 0, unit * 1.9, 0, 0, rOut);
-            g.addColorStop(0, tint(0));
-            g.addColorStop(0.06, tint(glow));
-            g.addColorStop(0.3, tint(glow * 0.36));
-            g.addColorStop(1, tint(0));
-            ctx.fillStyle = g;
-            ctx.beginPath();
-            ctx.arc(0, 0, rOut, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.restore();
-        };
-
-        paintHalf(false);
-        ctx.fillStyle = '#020307';
-        ctx.beginPath();
-        ctx.arc(cx, cy, rShadow, 0, Math.PI * 2);
-        ctx.fill();
-        paintHalf(true);
-
-        ctx.lineWidth = 5;
-        ctx.strokeStyle = tint(0.12 + sim.absorbGlow * 0.1);
-        ctx.beginPath();
-        ctx.arc(cx, cy, rShadow, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.lineWidth = 1.2;
-        ctx.strokeStyle = tint(0.6);
-        ctx.stroke();
+        this.paintBackdrop(sim, this.canvas.width, this.canvas.height, view.dpr);
+        ctx.drawImage(this.backdrop, 0, 0, w, h);
 
         const drawCount = sim.drawCount;
-        if (drawCount <= 0) return;
-
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
         ctx.lineWidth = 1.15;
@@ -1082,5 +1153,6 @@ export class Canvas2DRenderer {
             ctx.fill();
         }
         ctx.restore();
+        return true;
     }
 }

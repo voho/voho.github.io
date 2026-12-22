@@ -1,6 +1,23 @@
 /* Main styles for Vojta Hordějčuk's website */
 
+/* Self-hosted subset (Latin + Latin Extended-A): no third-party request has
+   to finish before the first paint. */
+@font-face {
+    font-family: 'Fira Sans';
+    font-weight: 400;
+    font-display: swap;
+    src: url("fonts/fira-sans-400.woff2") format("woff2");
+}
+
+@font-face {
+    font-family: 'Fira Sans';
+    font-weight: 700;
+    font-display: swap;
+    src: url("fonts/fira-sans-700.woff2") format("woff2");
+}
+
 :root {
+    --shadow: 34vmin; /* on-screen radius of the rendered shadow */
     --bg: #05070d;
     --accent: #59d7ff;
     --accent-spotify: #34e5c2;
@@ -24,14 +41,14 @@ body {
 body {
     font-family: 'Fira Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
     background-color: var(--bg);
-    /* Static stand-in for the black hole: what shows before the first frame,
-       without JavaScript, and through the canvas while it fades in. */
+    /* Static stand-in for the black hole: what shows before the first frame
+       and through the canvas while it fades in. */
     background-image: radial-gradient(circle at 50% 50%,
-        #000 0, #000 19.5vmin,
-        rgba(255, 214, 150, 0.55) 20vmin,
-        rgba(214, 132, 60, 0.20) 24vmin,
-        rgba(150, 62, 20, 0.08) 40vmin,
-        rgba(5, 7, 13, 0) 62vmin);
+        #000 0, #000 calc(var(--shadow) * 0.98),
+        rgba(255, 214, 150, 0.45) var(--shadow),
+        rgba(214, 132, 60, 0.16) calc(var(--shadow) * 1.14),
+        rgba(150, 62, 20, 0.06) calc(var(--shadow) * 1.5),
+        rgba(5, 7, 13, 0) calc(var(--shadow) * 2));
     color: #fff;
     overflow-x: hidden;
     /* One screen, no scrolling: kill rubber-banding, double-tap zoom delay
@@ -343,6 +360,12 @@ h1 {
     }
 }
 
+/* Animating a blur repaints the text every frame; weak devices are busy
+   compiling shaders at that moment, so they get the plain fade. */
+.js.low-power.is-ready .reveal {
+    animation-name: fade-in;
+}
+
 /* --- Responsive ---------------------------------------------------------- */
 
 @media (max-width: 400px) {
@@ -351,6 +374,13 @@ h1 {
         padding-right: 16px;
         padding-left: max(16px, env(safe-area-inset-left));
         padding-right: max(16px, env(safe-area-inset-right));
+    }
+}
+
+/* The camera stands further back in narrow views (NARROW_ASPECT in config.js). */
+@media (max-aspect-ratio: 4/5) {
+    :root {
+        --shadow: 28vmin;
     }
 }
 

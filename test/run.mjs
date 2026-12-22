@@ -5,7 +5,7 @@
 import { BlackHoleSimulation } from '../simulation.js';
 import { SHADERS } from '../renderer.js';
 import { config } from '../config.js';
-import { QualityGovernor } from '../quality.js';
+import { QualityGovernor, pixelRatios } from '../quality.js';
 
 let failed = false;
 const check = (label, ok) => {
@@ -115,6 +115,14 @@ for (const [w, h] of [[1440, 900], [390, 844], [844, 390], [3840, 2160]]) {
         && allFinite(sim.pLineBuf.subarray(0, sim.drawCount * 12))
         && allFinite(sim.pHeadBuf.subarray(0, sim.drawCount * 7))
         && allFinite(sim.bhT1) && allFinite(sim.bhN) && allFinite(sim.bhT2);
+    let longestTail = 0;
+    for (let i = 0; i < sim.drawCount; i++) {
+        const l = i * 12;
+        longestTail = Math.max(longestTail, Math.hypot(
+            (sim.pLineBuf[l + 6] - sim.pLineBuf[l]) * 1440 / 1800,
+            (sim.pLineBuf[l + 7] - sim.pLineBuf[l + 1]) * 0.5));
+    }
+    check('no particle tail stretches across the shadow', longestTail < 0.061);
     check(`180-step soak leaves all simulation arrays finite (0 NaNs, drawCount=${sim.drawCount})`, arraysOk);
 }
 
@@ -132,7 +140,7 @@ for (const [w, h] of [[1440, 900], [390, 844], [844, 390], [3840, 2160]]) {
 
 // --- 6. GLSL shader syntax & delimiter checks -------------------------------
 const shaderNames = Object.keys(SHADERS);
-check('renderer exports all 10 expected shaders', shaderNames.length === 10);
+check('renderer exports all 11 expected shaders', shaderNames.length === 11);
 for (const [name, src] of Object.entries(SHADERS)) {
     const hasVer = src.startsWith('#version 300 es');
     let braces = 0;
@@ -171,7 +179,21 @@ for (const [name, src] of Object.entries(SHADERS)) {
     run(slow, 20, 30);
     const s = slow.settings;
     check('a slow device bottoms out at minimum scale with lite effects',
-        s.scale === config.SCALE_MIN && s.bloom === false && s.marchSteps === config.LITE.marchSteps);
+        s.scale === config.SCALE_MIN && s.halfRate && s.marchSteps === config.LITE.marchSteps);
+
+    const steps = new QualityGovernor(false);
+    let drops = 0;
+    for (let i = 0; i < 20 * 10 && !steps.lite; i++) if (steps.sample(1 / 20, 60)) drops++;
+    check(`a very slow device reaches the lowest level in ${drops} steps`, steps.lite && drops <= 3);
+
+    // The lowest level targets 30 fps. Holding it is fine; missing it is not.
+    const holds = new QualityGovernor(false, true);
+    for (let i = 0; i < 30 * 30; i++) holds.sample(1 / 30, 30);
+    check('holding 30 fps at the lowest level keeps the renderer and never climbs from a fallback',
+        !holds.exhausted && holds.lite);
+    const hopeless = new QualityGovernor(false, true);
+    for (let i = 0; i < 10 * 10; i++) hopeless.sample(1 / 10, 30);
+    check('a device too slow for the lowest level is reported as exhausted', hopeless.exhausted);
 
     const fast = new QualityGovernor(true);
     run(fast, 60, 60);
@@ -201,6 +223,15 @@ for (const [name, src] of Object.entries(SHADERS)) {
 
     check(`a borderline device stops oscillating (${changes} level changes in 4 min, wait=${edge.probeAfter}s)`,
         changes <= 12 && edge.probeAfter === config.QUALITY_PROBE_MAX_S && edge.scale <= 0.92);
+}
+
+// --- Pixel budgets -----------------------------------------------------------
+for (const [w, h, dpr] of [[390, 844, 3], [1024, 1366, 2], [1440, 900, 2], [3840, 2160, 1], [5120, 2880, 2]]) {
+    const r = pixelRatios(w, h, dpr);
+    check(`${w}x${h}@${dpr}: scene ${r.scene.toFixed(2)}x, canvas ${r.canvas.toFixed(2)}x stay within budget`,
+        r.scene <= r.canvas && r.canvas <= dpr
+        && r.scene * r.scene * w * h <= config.SCENE_MAX_PIXELS * 1.001
+        && r.canvas * r.canvas * w * h <= config.CANVAS_MAX_PIXELS * 1.001);
 }
 
 // --- 9. Lowered particle capacity --------------------------------------------

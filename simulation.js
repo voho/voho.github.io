@@ -6,6 +6,14 @@
 
 import { config } from './config.js';
 
+// Apparent-position lens fitted to the raymarcher's ray paths, shared by the
+// particles here and the GPU dust (see DUST_VS in renderer.js): Einstein
+// radius squared = w^2 (A + B r), with w going 0 -> 1 from front to behind.
+export const LENS_A = 7.44;
+export const LENS_B = 2.23;
+
+const MAX_TAIL = 0.06; // on screen, as a fraction of the shorter side
+
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 
 export class BlackHoleSimulation {
@@ -274,9 +282,9 @@ export class BlackHoleSimulation {
         this.emitCursorStream(nx, ny, 0, 0, config.BUTTON_PULSE_COUNT, 0.36, 0.64);
     }
 
-    ignite() {
+    ignite(flyIn = true) {
         this.igniteT = 0;
-        this.dolly = 1;
+        this.dolly = flyIn ? 1 : 0;
         this.absorbGlow = Math.max(this.absorbGlow, 0.65);
         this.emitShowcaseBurst(config.IGNITE_BURST_COUNT);
     }
@@ -398,27 +406,17 @@ export class BlackHoleSimulation {
             let ay = yCam * invZCam;
 
             const bWorld = Math.sqrt(ax * ax + ay * ay) * camWorldRatio;
-            const behind = clamp((zCam - cam.dist) * 0.45, 0, 1);
-            let lensScale = 1;
-            if (behind > 0.01 && bWorld > 0.08) {
-                const rE2 = 4.2 * behind;
-                lensScale = (0.5 * (bWorld + Math.sqrt(bWorld * bWorld + 4 * rE2))) / bWorld;
-                ax *= lensScale;
-                ay *= lensScale;
-            }
-
-            // Smooth behind-shadow eclipse occlusion
-            const bProj = bWorld * lensScale;
-            const behindFade = clamp((zCam - (cam.dist + 0.1)) * 1.25, 0, 1);
-            const shadowMask = clamp((bProj - 2.05) * 1.42857, 0, 1);
-            const occ = 1 - behindFade * (1 - shadowMask);
-            if (occ <= 0.008) continue;
-
             const rNow = Math.sqrt(r2Now);
+            const w = 0.5 + 0.5 * (zCam - cam.dist) / rNow;
+            const rE2 = w * w * (LENS_A + LENS_B * rNow);
+            const lensScale = 0.5 + 0.5 * Math.sqrt(1 + 4 * rE2 / Math.max(bWorld * bWorld, 1e-4));
+            ax *= lensScale;
+            ay *= lensScale;
+
             const heat = clamp(1.85 / Math.max(1.05, rNow) - 0.14, 0, 1);
             const fadeAgeIn = age < 0.2 ? age * 5.0 : 1;
             const fadeAgeOut = age > (maxAge - 3) ? Math.max(0, (maxAge - age) / 3) : 1;
-            const alpha = occ * fadeAgeIn * fadeAgeOut * fade * (0.50 + 0.50 * heat);
+            const alpha = fadeAgeIn * fadeAgeOut * fade * (0.50 + 0.50 * heat);
             if (alpha <= 0.006) continue;
 
             const vMag = Math.sqrt(vx * vx + vy * vy + vz * vz);
@@ -428,8 +426,16 @@ export class BlackHoleSimulation {
             const tdx = txW - cam.ro[0], tdy = tyW - cam.ro[1], tdz = tzW - cam.ro[2];
             const tzCam = Math.max(0.6, tdx * cam.ww[0] + tdy * cam.ww[1] + tdz * cam.ww[2]);
             const invTzScale = (cam.fov / tzCam) * lensScale;
-            const tax = (tdx * cam.uu[0] + tdy * cam.uu[1] + tdz * cam.uu[2]) * invTzScale;
-            const tay = (tdx * cam.vv[0] + tdy * cam.vv[1] + tdz * cam.vv[2]) * invTzScale;
+            let tax = (tdx * cam.uu[0] + tdy * cam.uu[1] + tdz * cam.uu[2]) * invTzScale;
+            let tay = (tdx * cam.vv[0] + tdy * cam.vv[1] + tdz * cam.vv[2]) * invTzScale;
+
+            // Right behind the hole the head's lens factor is huge and would
+            // stretch the tail into a line across the shadow.
+            const tailLen = Math.hypot(tax - ax, tay - ay);
+            if (tailLen > MAX_TAIL) {
+                tax = ax + (tax - ax) * MAX_TAIL / tailLen;
+                tay = ay + (tay - ay) * MAX_TAIL / tailLen;
+            }
 
             const warmR = 0.96 + heat * 0.04;
             const warmG = 0.44 + heat * 0.52;
